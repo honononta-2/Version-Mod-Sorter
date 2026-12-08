@@ -12,6 +12,7 @@ import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.lang.management.ManagementFactory;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -27,6 +28,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 // mods/ 配下のサブフォルダにあるjarを Fabric Loader公式の fabric.addMods 経由で読み込ませる
 //
@@ -265,6 +270,7 @@ public class VersionModSorter implements LanguageAdapter {
         }
         command.addAll(Arrays.asList(gameArgs));
 
+        closeModLoadingScreen(loader.getGameDir());
         long launchTime = System.currentTimeMillis();
         Process process = new ProcessBuilder(command).inheritIO().start();
         int exitCode = process.waitFor();
@@ -272,6 +278,119 @@ public class VersionModSorter implements LanguageAdapter {
             analyzeCrash(loader, mcVersion, extraPaths, launchTime);
         }
         System.exit(exitCode);
+    }
+
+    // 再起動前の親側でMod Loading Screenが開いたまま残らないよう閉じ、終了完了まで待つ
+    private static void closeModLoadingScreen(Path gameDir) {
+        if (System.getProperty("mod-loading-screen.loaded") == null) {
+            return;
+        }
+        try {
+            Class<?> als = ClassLoader.getSystemClassLoader()
+                    .loadClass("io.github.gaming32.modloadingscreen.ActualLoadingScreen");
+            Method close = als.getDeclaredMethod("close");
+            close.setAccessible(true);
+            close.invoke(null);
+        } catch (Throwable t) {
+            log("Failed to close Mod Loading Screen: " + t);
+            return;
+        }
+        waitForMlsIpcExit();
+        waitForMlsFileUnlock(gameDir.resolve(".cache").resolve("mod-loading-screen").resolve("flatlaf.jar"),
+                System.currentTimeMillis() + 5000L);
+    }
+
+    private static void waitForMlsIpcExit() {
+        try {
+            Class<?> phClass = Class.forName("java.lang.ProcessHandle");
+            Class<?> infoClass = Class.forName("java.lang.ProcessHandle$Info");
+            Method infoMethod = phClass.getMethod("info");
+            Method commandLineMethod = infoClass.getMethod("commandLine");
+            Method commandMethod = infoClass.getMethod("command");
+            Method onExitMethod = phClass.getMethod("onExit");
+            Method destroyForciblyMethod = phClass.getMethod("destroyForcibly");
+
+            Object current = phClass.getMethod("current").invoke(null);
+            List<?> children;
+            try (Stream<?> stream = (Stream<?>) phClass.getMethod("children").invoke(current)) {
+                children = stream.collect(Collectors.toList());
+            }
+            for (Object child : children) {
+                Object info = infoMethod.invoke(child);
+                Optional<?> cmdLine = (Optional<?>) commandLineMethod.invoke(info);
+                if (cmdLine.isPresent()) {
+                    if (!cmdLine.get().toString().contains("mlsipc.present")) {
+                        continue;
+                    }
+                } else {
+                    // WindowsではcommandLineが空のため実行ファイル名で判定する
+                    Optional<?> cmd = (Optional<?>) commandMethod.invoke(info);
+                    if (!cmd.isPresent() || !isJavaCommand(cmd.get().toString())) {
+                        continue;
+                    }
+                }
+                CompletableFuture<?> onExit = (CompletableFuture<?>) onExitMethod.invoke(child);
+                try {
+                    onExit.get(3000L, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException te) {
+                    destroyForciblyMethod.invoke(child);
+                    onExit.get(2000L, TimeUnit.MILLISECONDS);
+                }
+            }
+        } catch (Throwable ignored) {
+            // ProcessHandleの無い古いJVMやタイムアウト時はファイルロック確認へフォールバックする
+        }
+    }
+
+    private static boolean isJavaCommand(String command) {
+        Path fileName = Paths.get(command).getFileName();
+        if (fileName == null) {
+            return false;
+        }
+        String name = fileName.toString().toLowerCase(Locale.ROOT);
+        return name.equals("java") || name.equals("java.exe")
+                || name.equals("javaw") || name.equals("javaw.exe");
+    }
+
+    // Windowsで親側IPCクライアントが解放する前のflatlaf.jarへ子が上書きして失敗するのを防ぐ
+    private static void waitForMlsFileUnlock(Path flatlaf, long deadline) {
+        if (!Files.isRegularFile(flatlaf)) {
+            return;
+        }
+        Path probe = flatlaf.resolveSibling(flatlaf.getFileName() + ".vmsprobe");
+        while (true) {
+            try {
+                // 使用中ファイルの削除・リネーム失敗を利用してロック解除を確認する
+                Files.move(flatlaf, probe, StandardCopyOption.REPLACE_EXISTING);
+                for (int i = 0; ; i++) {
+                    try {
+                        Files.move(probe, flatlaf, StandardCopyOption.REPLACE_EXISTING);
+                        return;
+                    } catch (IOException restoreError) {
+                        if (i >= 20) {
+                            return;
+                        }
+                        try {
+                            Thread.sleep(50L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
+                }
+            } catch (IOException e) {
+                if (System.currentTimeMillis() >= deadline) {
+                    log("Timed out waiting for Mod Loading Screen file unlock: " + e);
+                    return;
+                }
+                try {
+                    Thread.sleep(50L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
     }
 
     // 子プロセスの異常終了時の痕跡解析と通知
